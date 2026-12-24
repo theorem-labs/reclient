@@ -1,17 +1,569 @@
 name: Build Linux reclient release assets
 
 on:
-  push:
-    branches: [ci/linux-arm64-release]
+  workflow_dispatch:
+    inputs:
+      base_commit:
+        description: Full commit SHA in bazelbuild/reclient for the unmodified tools
+        default: 2df86f634e1f8213e0e0c32940303ae6da7e589d
+        required: true
+        type: string
+      patched_release_commit:
+        description: Fork release commit containing both fixes (empty builds the upstream commit)
+        type: string
+      release_tag:
+        description: Existing Git tag for a new GitHub release (empty builds artifacts without publishing)
+        type: string
+      diagnostic_run:
+        description: Previous Actions run with an arm64 artifact to diagnose (no build or publish)
+        type: string
 
-permissions: {}
+permissions:
+  contents: read
+
+env:
+  BASE_COMMIT: ${{ inputs.base_commit }}
+  PATCHED_RELEASE_COMMIT: ${{ inputs.patched_release_commit }}
+  SOURCE_COMMIT: ${{ inputs.patched_release_commit || inputs.base_commit }}
+  SOURCE_REPOSITORY: ${{ inputs.patched_release_commit != '' && github.repository || 'bazelbuild/reclient' }}
+
+defaults:
+  run:
+    shell: bash
 
 jobs:
-  register:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 3
+  diagnose:
+    if: inputs.diagnostic_run != ''
+    runs-on: ubuntu-24.04-arm
+    permissions:
+      actions: read
     steps:
-      - name: Verify the registration ref
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.diagnostic_run }}
+          name: linux-arm64
+          path: ${{ runner.temp }}/scanner-diagnostic
+      - name: Run the packaged scanner directly
+        working-directory: ${{ runner.temp }}/scanner-diagnostic
         run: |
-          test "$GITHUB_REPOSITORY" = theorem-labs/reclient
-          test "$GITHUB_REF" = refs/heads/ci/linux-arm64-release
+          test "$(uname -m)" = aarch64
+          sha256sum --check --strict SHA256SUMS
+          scanner="$PWD/scandeps_server-linux-arm64"
+          chmod +x "$scanner"
+          file "$scanner"
+          readelf -dW "$scanner"
+          ldd "$scanner" || printf 'ldd exited %s\n' "$?"
+          "$scanner" --version || printf 'scandeps_server --version exited %s\n' "$?"
+          probe=$(mktemp -d)
+          ulimit -c 0
+          for address in "unix://$probe/depscan.sock" 127.0.0.1:0; do
+            printf '\nScanner address: %s\n' "$address"
+            status=0
+            GLOG_logtostderr=1 timeout --kill-after=2s 8s "$scanner" \
+              --server_address "$address" --cache_dir '' --deps_cache_max_mb 128 \
+              --noenable_deps_cache || status=$?
+            printf 'Direct scanner exit status: %s\n' "$status"
+          done
+
+  build:
+    if: inputs.diagnostic_run == ''
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: amd64
+            machine: x86_64
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+            machine: aarch64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - name: Check inputs and runner architecture
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          MACHINE: ${{ matrix.machine }}
+        run: |
+          test "$(uname -m)" = "$MACHINE"
+          [[ "$BASE_COMMIT" =~ ^[0-9a-f]{40}$ ]]
+          if [[ -n "$PATCHED_RELEASE_COMMIT" ]]; then
+            [[ "$PATCHED_RELEASE_COMMIT" =~ ^[0-9a-f]{40}$ ]]
+          fi
+          if [[ -n "$RELEASE_TAG" ]]; then
+            git check-ref-format "refs/tags/$RELEASE_TAG"
+          fi
+
+      - name: Check out the release source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ env.SOURCE_REPOSITORY }}
+          ref: ${{ env.SOURCE_COMMIT }}
+          path: base
+          persist-credentials: false
+          fetch-depth: ${{ inputs.patched_release_commit != '' && '0' || '1' }}
+
+      - name: Set up Bazel
+        uses: bazel-contrib/setup-bazel@f3f50ea6791b9b0f4c4eeabba4507422426462f5 # 0.9.1
+
+      - name: Build native proxy, bootstrap and scanner
+        working-directory: base
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$SOURCE_COMMIT"
+          if [[ -n "$PATCHED_RELEASE_COMMIT" ]]; then
+            git merge-base --is-ancestor "$BASE_COMMIT" HEAD
+            git diff --exit-code "$BASE_COMMIT" HEAD -- go.mod go.sum
+            sha256sum third_party/patches/remote-apis-sdks/remote-apis-sdks-execution-stream.patch
+          fi
+
+          query='mnemonic("CppLink", //cmd/scandeps:scandeps_server_native)'
+          original_link=$(bazel aquery --config=clangscandeps --include_param_files "$query")
+          [[ "$original_link" == *'Mnemonic: CppLink'* ]] || { echo 'Scanner link action not found.' >&2; exit 1; }
+          package_opts=()
+          if [[ "$original_link" == *'--wrap=getentropy'* ]]; then
+            # The legacy wrapper aborts when native gRPC initializes.
+            # Overlay only the link metadata and compile the original source.
+            overlay=$(mktemp -d "$RUNNER_TEMP/reclient-bazel-overlay.XXXXXXXX")
+            python3 - "$overlay" <<'PY'
+          from pathlib import Path
+          import sys
+
+          source = Path('cmd/scandeps').resolve()
+          package = Path(sys.argv[1]) / 'cmd/scandeps'
+          package.mkdir(parents=True)
+          metadata = (source / 'BUILD.bazel').read_text()
+          flag = '            "-Wl,--wrap=getentropy",\n'
+          if metadata.count(flag) != 1:
+              sys.exit('Expected exactly one legacy getentropy wrapper in the scanner target.')
+          (package / 'BUILD.bazel').write_text(metadata.replace(flag, ''))
+          (package / 'scandeps.cc').symlink_to(source / 'scandeps.cc')
+          PY
+
+            package_opts=("--package_path=$overlay:%workspace%")
+            scanner_link=$(bazel aquery --config=clangscandeps --include_param_files \
+              "${package_opts[@]}" "$query")
+            if [[ "$scanner_link" != *'Mnemonic: CppLink'* || "$scanner_link" == *'--wrap=getentropy'* ]]; then
+              echo 'Expected a configured scanner link without the legacy getentropy wrapper.' >&2
+              exit 1
+            fi
+            echo 'Configured scanner link omits the legacy getentropy wrapper.'
+          fi
+
+          bazel build --config=clangscandeps --jobs="$(nproc)" \
+            "${package_opts[@]}" \
+            //cmd/reproxy:reproxy //cmd/bootstrap:bootstrap //cmd/scandeps:scandeps_server
+          git diff --exit-code "$SOURCE_COMMIT" --
+          mkdir -p "$RUNNER_TEMP/release"
+          for name in reproxy bootstrap; do
+            install "bazel-bin/cmd/$name/${name}_/$name" "$RUNNER_TEMP/release/$name-linux-$ARCH"
+          done
+          scanner="$RUNNER_TEMP/release/scandeps_server-linux-$ARCH"
+          install bazel-bin/cmd/scandeps/scandeps_server "$scanner"
+          if (( ${#package_opts[@]} )); then
+            readelf --dyn-syms --wide "$scanner" \
+              | jq -eRs 'test("UND[[:space:]]+getentropy@GLIBC_")'
+          fi
+
+      - name: Test and build rewrapper
+        working-directory: base
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$SOURCE_COMMIT"
+          printf 'rewrapper source: %s\n' "$SOURCE_COMMIT"
+          bazel test --config=clangscandeps //internal/pkg/rewrapper:rewrapper_test
+          bazel build --config=clangscandeps //cmd/rewrapper:rewrapper
+          mkdir -p "$RUNNER_TEMP/release"
+          install bazel-bin/cmd/rewrapper/rewrapper_/rewrapper "$RUNNER_TEMP/release/rewrapper-linux-$ARCH"
+          "$RUNNER_TEMP/release/rewrapper-linux-$ARCH" --version
+
+      - name: Set up Go for the loopback recorder
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: base/go.mod
+          cache: false
+
+      - name: Exercise the native release against a local Remote Execution API recorder
+        working-directory: base
+        env:
+          GOWORK: 'off'
+          ARCH: ${{ matrix.arch }}
+          SMOKE_BIN: ${{ runner.temp }}/smoke-bin
+        run: |
+          install -d "$SMOKE_BIN"
+          for name in bootstrap reproxy rewrapper scandeps_server; do
+            install "$RUNNER_TEMP/release/$name-linux-$ARCH" "$SMOKE_BIN/$name"
+          done
+          cat > "$RUNNER_TEMP/reclient_smoke_test.go" <<'GO'
+          package smoke
+
+          import (
+            "fmt"
+            "net"
+            "os"
+            "os/exec"
+            "path/filepath"
+            "slices"
+            "strings"
+            "sync/atomic"
+            "testing"
+
+            "github.com/bazelbuild/remote-apis-sdks/go/pkg/digest"
+            "github.com/bazelbuild/remote-apis-sdks/go/pkg/fakes"
+            repb "github.com/bazelbuild/remote-apis/build/bazel/remote/execution/v2"
+            bspb "google.golang.org/genproto/googleapis/bytestream"
+            oppb "google.golang.org/genproto/googleapis/longrunning"
+            "google.golang.org/grpc"
+            "google.golang.org/protobuf/proto"
+            "google.golang.org/protobuf/types/known/anypb"
+          )
+
+          type recorder struct {
+            repb.UnimplementedExecutionServer
+            cas *fakes.CAS
+            calls atomic.Int32
+            waits atomic.Int32
+            resume bool
+            result atomic.Pointer[oppb.Operation]
+          }
+
+          var args = []string{"/bin/echo", "remote-reclient-smoke"}
+
+          func (r *recorder) Execute(req *repb.ExecuteRequest, stream repb.Execution_ExecuteServer) error {
+            r.calls.Add(1)
+            a := new(repb.Action)
+            c := new(repb.Command)
+            read := func(d *repb.Digest, m proto.Message) error {
+              b, ok := r.cas.Get(digest.NewFromProtoUnvalidated(d))
+              if !ok {
+                return fmt.Errorf("missing uploaded blob %v", d)
+              }
+              return proto.Unmarshal(b, m)
+            }
+            if err := read(req.ActionDigest, a); err != nil {
+              return err
+            }
+            if err := read(a.CommandDigest, c); err != nil {
+              return err
+            }
+            if !slices.Equal(c.Arguments, args) {
+              return fmt.Errorf("unexpected command: %v", c.Arguments)
+            }
+            out, err := exec.CommandContext(stream.Context(), args[0], args[1:]...).Output()
+            if err != nil {
+              return err
+            }
+            response, err := anypb.New(&repb.ExecuteResponse{Result: &repb.ActionResult{StdoutRaw: out}})
+            if err != nil {
+              return err
+            }
+            done := &oppb.Operation{Name: "instance/operations/smoke", Done: true, Result: &oppb.Operation_Response{Response: response}}
+            if r.resume {
+              r.result.Store(done)
+              return stream.Send(&oppb.Operation{Name: done.GetName()})
+            }
+            return stream.Send(done)
+          }
+
+          func (r *recorder) WaitExecution(req *repb.WaitExecutionRequest, stream repb.Execution_WaitExecutionServer) error {
+            r.waits.Add(1)
+            result := r.result.Load()
+            if result == nil || req.GetName() != result.GetName() {
+              return fmt.Errorf("unexpected WaitExecution for %q", req.GetName())
+            }
+            return stream.Send(result)
+          }
+
+          func TestRelease(t *testing.T) {
+            bin := os.Getenv("SMOKE_BIN")
+            if bin == "" {
+              t.Fatal("SMOKE_BIN must contain the four runnable binaries")
+            }
+            listener, err := net.Listen("tcp", "127.0.0.1:0")
+            if err != nil {
+              t.Fatal(err)
+            }
+            server := grpc.NewServer()
+            cas, ac := fakes.NewCAS(), fakes.NewActionCache()
+            r := &recorder{cas: cas, resume: os.Getenv("PATCHED_RELEASE_COMMIT") != ""}
+            var wantWaits int32
+            if r.resume {
+              wantWaits = 1
+            }
+            repb.RegisterExecutionServer(server, r)
+            repb.RegisterContentAddressableStorageServer(server, cas)
+            repb.RegisterCapabilitiesServer(server, fakes.NewExec(t, ac, cas))
+            repb.RegisterActionCacheServer(server, ac)
+            bspb.RegisterByteStreamServer(server, cas)
+            go server.Serve(listener)
+            t.Cleanup(server.Stop)
+            for _, missing := range []bool{true, false} {
+              dir := t.TempDir()
+              addr, cfg := "unix://"+filepath.Join(dir, "reproxy.sock"), filepath.Join(dir, "settings.cfg")
+              settings := fmt.Sprintf("server_address=%s\nservice=%s\ninstance=instance\nservice_no_security=true\nservice_no_auth=true\nlog_dir=%s\nproxy_log_dir=%s\nenable_deps_cache=false\n", addr, listener.Addr(), dir, dir)
+              if missing {
+                settings += "depsscan_connect_timeout=1s\ndepsscanner_address=exec://" + filepath.Join(dir, "missing-scandeps-server") + "\n"
+              }
+              if err := os.WriteFile(cfg, []byte(settings), 0600); err != nil {
+                t.Fatal(err)
+              }
+              boot := []string{"--cfg=" + cfg, "--re_proxy=" + filepath.Join(bin, "reproxy"), "--output_dir=" + dir, "--reproxy_wait_seconds=12"}
+              cmd := exec.CommandContext(t.Context(), filepath.Join(bin, "bootstrap"), boot...)
+              out, err := cmd.CombinedOutput()
+              if err != nil {
+                if missing && strings.Contains(string(out), "scanner") && r.calls.Load() == 0 && r.waits.Load() == 0 {
+                  t.Logf("bootstrap rejected an absent scanner: %v: %s", err, out)
+                  continue
+                }
+                t.Fatalf("bootstrap: %v: %s", err, out)
+              }
+              t.Cleanup(func() {
+                stop := exec.Command(filepath.Join(bin, "bootstrap"), append(slices.Clone(boot), "--shutdown")...)
+                if out, err := stop.CombinedOutput(); err != nil {
+                  t.Errorf("bootstrap shutdown: %v: %s", err, out)
+                }
+              })
+              flags := []string{"--server_address=" + addr, "--exec_root=" + dir, "--exec_strategy=remote", "--remote_accept_cache=false", "--reclient_timeout=15s", "--"}
+              wrapper := exec.CommandContext(t.Context(), filepath.Join(bin, "rewrapper"), append(flags, args...)...)
+              wrapper.Dir = dir
+              out, err = wrapper.CombinedOutput()
+              if missing {
+                if err == nil || r.calls.Load() != 0 || r.waits.Load() != 0 || !strings.Contains(string(out), "scanner") {
+                  t.Fatalf("missing scanner control: err=%v, Execute=%d, WaitExecution=%d, output=%q", err, r.calls.Load(), r.waits.Load(), out)
+                }
+                t.Logf("rewrapper refused before Execute without a scanner: %s", out)
+                continue
+              }
+              if err != nil || string(out) != "remote-reclient-smoke\n" || r.calls.Load() != 1 || r.waits.Load() != wantWaits {
+                t.Fatalf("rewrapper: err=%v, Execute=%d, WaitExecution=%d (want %d), output=%q", err, r.calls.Load(), r.waits.Load(), wantWaits, out)
+              }
+              t.Logf("bootstrap started reproxy and scandeps_server; rewrapper returned %q after one Execute and %d WaitExecution calls", out, r.waits.Load())
+            }
+          }
+          GO
+          go test -mod=readonly -v -timeout 75s "$RUNNER_TEMP/reclient_smoke_test.go"
+
+      - name: Record artifact digests
+        env:
+          ARCH: ${{ matrix.arch }}
+        working-directory: ${{ runner.temp }}/release
+        run: |
+          sha256sum -- *-linux-"$ARCH" | tee SHA256SUMS
+          cat SHA256SUMS >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linux-${{ matrix.arch }}
+          path: ${{ runner.temp }}/release/
+          if-no-files-found: error
+
+  remotetool:
+    if: inputs.diagnostic_run == ''
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: amd64
+            machine: x86_64
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+            machine: aarch64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ env.SOURCE_REPOSITORY }}
+          ref: ${{ env.SOURCE_COMMIT }}
+          path: base
+          persist-credentials: false
+
+      - uses: bazel-contrib/setup-bazel@f3f50ea6791b9b0f4c4eeabba4507422426462f5 # 0.9.1
+
+      - name: Build native remotetool from the release source
+        working-directory: base
+        env:
+          ARCH: ${{ matrix.arch }}
+          MACHINE: ${{ matrix.machine }}
+        run: |
+          test "$(uname -m)" = "$MACHINE"
+          test "$(git rev-parse HEAD)" = "$SOURCE_COMMIT"
+          target=@com_github_bazelbuild_remote_apis_sdks//go/cmd/remotetool:remotetool
+          bazel build --config=clangscandeps "$target"
+          binary=$(bazel cquery --config=clangscandeps --output=files "$target")
+          test -x "$binary"
+          mkdir -p "$RUNNER_TEMP/remotetool-release"
+          install "$binary" "$RUNNER_TEMP/remotetool-release/remotetool-linux-$ARCH"
+          git diff --exit-code "$SOURCE_COMMIT" --
+
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: base/go.mod
+          cache: false
+
+      - name: Verify native remotetool digest-only downloads
+        working-directory: base
+        env:
+          GOWORK: 'off'
+          REMOTETOOL: ${{ runner.temp }}/remotetool-release/remotetool-linux-${{ matrix.arch }}
+        run: |
+          cat > "$RUNNER_TEMP/remotetool_smoke_test.go" <<'GO'
+          package smoke
+
+          import (
+            "bytes"
+            "crypto/sha256"
+            "fmt"
+            "net"
+            "os"
+            "os/exec"
+            "path/filepath"
+            "strings"
+            "sync/atomic"
+            "testing"
+
+            repb "github.com/bazelbuild/remote-apis/build/bazel/remote/execution/v2"
+            "github.com/bazelbuild/remote-apis-sdks/go/pkg/fakes"
+            bspb "google.golang.org/genproto/googleapis/bytestream"
+            "google.golang.org/grpc"
+            "google.golang.org/grpc/codes"
+            "google.golang.org/grpc/status"
+          )
+
+          type blobRecorder struct {
+            bspb.UnimplementedByteStreamServer
+            name string
+            blob []byte
+            reads atomic.Int32
+            corrupt atomic.Bool
+          }
+
+          func (r *blobRecorder) Read(req *bspb.ReadRequest, stream bspb.ByteStream_ReadServer) error {
+            if req.GetResourceName() != r.name || req.GetReadOffset() != 0 {
+              return status.Errorf(codes.InvalidArgument, "unexpected blob request: %s", req)
+            }
+            r.reads.Add(1)
+            data := r.blob
+            if r.corrupt.Load() {
+              data = bytes.Clone(data)
+              data[0] ^= 1
+            }
+            return stream.Send(&bspb.ReadResponse{Data: data})
+          }
+
+          func TestDownloadBlob(t *testing.T) {
+            blob := []byte("native digest fixture\x00\n")
+            want := sha256.Sum256(blob)
+            digest := fmt.Sprintf("%x/%d", want, len(blob))
+            r := &blobRecorder{name: "lean/blobs/" + digest, blob: blob}
+            lis, err := net.Listen("tcp", "127.0.0.1:0")
+            if err != nil {
+              t.Fatal(err)
+            }
+            server := grpc.NewServer()
+            bspb.RegisterByteStreamServer(server, r)
+            repb.RegisterCapabilitiesServer(server, fakes.NewExec(t, fakes.NewActionCache(), fakes.NewCAS()))
+            go server.Serve(lis)
+            t.Cleanup(server.Stop)
+
+            dir := t.TempDir()
+            download := func(path string) ([]byte, error) {
+              cmd := exec.CommandContext(t.Context(), os.Getenv("REMOTETOOL"),
+                "--service="+lis.Addr().String(), "--instance=lean", "--service_no_security",
+                "--operation=download_blob", "--digest="+digest, "--path="+path, "--overwrite",
+                "--log_dir="+dir, "--rpc_timeouts=default=30s")
+              return cmd.CombinedOutput()
+            }
+            r.corrupt.Store(true)
+            corruptPath := filepath.Join(dir, "corrupt")
+            out, err := download(corruptPath)
+            if err == nil || r.reads.Load() != 1 || !strings.Contains(string(out), "calculated digest") ||
+              !strings.Contains(string(out), "expected digest "+digest) {
+              t.Fatalf("same-size corrupt-blob control: err=%v reads=%d output=%s", err, r.reads.Load(), out)
+            }
+            if _, err := os.Stat(corruptPath); !os.IsNotExist(err) {
+              t.Fatalf("corrupt download left an output file: %v", err)
+            }
+            t.Logf("rejected a same-size body with the wrong hash for %s", digest)
+
+            r.corrupt.Store(false)
+            path := filepath.Join(dir, "download")
+            out, err = download(path)
+            if err != nil || r.reads.Load() != 2 {
+              t.Fatalf("download_blob: err=%v reads=%d output=%s", err, r.reads.Load(), out)
+            }
+            got, err := os.ReadFile(path)
+            if err != nil {
+              t.Fatal(err)
+            }
+            if !bytes.Equal(got, blob) || len(got) != len(blob) || sha256.Sum256(got) != want {
+              t.Fatalf("downloaded %x/%d, want %s", sha256.Sum256(got), len(got), digest)
+            }
+            t.Logf("native remotetool downloaded exact bytes for %s", digest)
+          }
+          GO
+          go test -mod=readonly -v -timeout 75s "$RUNNER_TEMP/remotetool_smoke_test.go"
+
+      - name: Record artifact digest
+        working-directory: ${{ runner.temp }}/remotetool-release
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: sha256sum "remotetool-linux-$ARCH" | tee SHA256SUMS | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linux-${{ matrix.arch }}-remotetool
+          path: ${{ runner.temp }}/remotetool-release/
+          if-no-files-found: error
+
+  publish:
+    if: github.repository == 'theorem-labs/reclient' && inputs.diagnostic_run == '' && inputs.release_tag != ''
+    needs: [build, remotetool]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+      - name: Verify and publish release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          # Compare the peeled commit so an annotated tag is accepted too.
+          ref="refs/tags/$RELEASE_TAG"
+          refs=$(git ls-remote --exit-code "https://github.com/$GITHUB_REPOSITORY.git" "$ref" "$ref^{}")
+          tagged_commit=$(awk -v ref="$ref" '
+            $2 == ref { direct = $1 }
+            $2 == ref "^{}" { peeled = $1 }
+            END { print peeled ? peeled : direct }
+          ' <<< "$refs")
+          if [[ "$tagged_commit" != "$SOURCE_COMMIT" ]]; then
+            printf 'Tag %s resolves to %s, not the built source %s.\n' "$RELEASE_TAG" "$tagged_commit" "$SOURCE_COMMIT" >&2
+            exit 1
+          fi
+
+          # Each manifest must name exactly its expected files, and every line must verify; publish only those files.
+          assets=()
+          check_manifest() {
+            local dir=dist/$1 name
+            shift
+            if ! diff -u --label expected --label "$dir/SHA256SUMS" \
+              <(printf '%s\n' "$@" | sort) <(awk '{ print $2 }' "$dir/SHA256SUMS" | sort) >&2; then
+              printf '%s/SHA256SUMS must name exactly: %s\n' "$dir" "$*" >&2
+              exit 1
+            fi
+            ( cd "$dir" && sha256sum --check --strict SHA256SUMS )
+            for name; do
+              assets+=("$dir/$name")
+            done
+          }
+          for arch in amd64 arm64; do
+            check_manifest "linux-$arch" {bootstrap,reproxy,scandeps_server,rewrapper}-linux-"$arch"
+            check_manifest "linux-$arch-remotetool" "remotetool-linux-$arch"
+          done
+          gh release create --repo "$GITHUB_REPOSITORY" --verify-tag --title "$RELEASE_TAG" --notes '' -- "$RELEASE_TAG" \
+            "${assets[@]}"
