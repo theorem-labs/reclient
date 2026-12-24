@@ -1,0 +1,17 @@
+name: Build Linux reclient release assets
+
+on:
+  push:
+    branches: [ci/linux-arm64-release]
+
+permissions: {}
+
+jobs:
+  register:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - name: Verify the registration ref
+        run: |
+          test "$GITHUB_REPOSITORY" = theorem-labs/reclient
+          test "$GITHUB_REF" = refs/heads/ci/linux-arm64-release
