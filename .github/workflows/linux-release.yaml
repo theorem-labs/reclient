@@ -732,25 +732,35 @@ jobs:
                     t.Fatalf("upload_blob: err=%v writes=%d; read back %d bytes at %s (err=%v); output=%s",
                       err, writes, len(got), digest, readErr, out)
                   }
-                  // OSS Verify also checks that FindMissingBlobs reports the uploaded digest present.
+                  // OSS Verify also checks that FindMissingBlobs reports the uploaded digest present. A digest
+                  // nobody uploaded goes in the same request and must be the only one reported missing, so a
+                  // CAS that calls every digest present fails here.
+                  absent := &repb.Digest{Hash: fmt.Sprintf("%x", sha256.Sum256(changed)), SizeBytes: int64(len(changed))}
                   lookupCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
                   defer cancel()
                   resp, err := repb.NewContentAddressableStorageClient(conn).FindMissingBlobs(lookupCtx, &repb.FindMissingBlobsRequest{
                     InstanceName: "rocq",
-                    BlobDigests: []*repb.Digest{{Hash: fmt.Sprintf("%x", want), SizeBytes: int64(len(blob))}},
+                    BlobDigests: []*repb.Digest{{Hash: fmt.Sprintf("%x", want), SizeBytes: int64(len(blob))}, absent},
                   })
-                  if err != nil || len(resp.GetMissingBlobDigests()) != 0 {
-                    t.Fatalf("FindMissingBlobs after upload of %s: missing=%v err=%v", digest, resp.GetMissingBlobDigests(), err)
+                  missing := resp.GetMissingBlobDigests()
+                  if err != nil || len(missing) != 1 || missing[0].GetHash() != absent.GetHash() || missing[0].GetSizeBytes() != absent.GetSizeBytes() {
+                    t.Fatalf("FindMissingBlobs after upload of %s: want only %s missing; missing=%v err=%v", digest, changedDigest, missing, err)
                   }
                   t.Logf("native remotetool uploaded exact bytes for %s", digest)
                 case exact:
                   t.Fatalf("control left the exact bytes at %s: err=%v output=%s", digest, err, out)
                 case tc.path == drifted:
-                  // upload_blob hashes the file and uses --digest only in its error text, so it uploads
-                  // the changed file under its own digest. If a client starts checking --digest, change this row.
+                  // The pinned upload_blob hashes the file and uses --digest only in its error text, so it
+                  // stores the changed file under its own digest and exits 0. A client that checks --digest
+                  // and refuses the file before writing is also correct. Either way the requested digest
+                  // must stay missing. The refusal's wording is not checked: the "upload" row runs the same
+                  // flags against the same kind of CAS, so a client that fails here but passes that row has
+                  // compared the file with --digest.
                   actual, actualErr := readBack(conn, changedDigest)
-                  if status.Code(readErr) != codes.NotFound || err != nil || writes != 1 || actualErr != nil || !bytes.Equal(actual, changed) {
-                    t.Fatalf("drifted file: want %s missing and the changed bytes at %s; exit=%v writes=%d read=%v alternate=%d bytes err=%v output=%s",
+                  rehashed := err == nil && writes == 1 && actualErr == nil && bytes.Equal(actual, changed)
+                  refused := err != nil && writes == 0 && status.Code(actualErr) == codes.NotFound
+                  if status.Code(readErr) != codes.NotFound || !(rehashed || refused) {
+                    t.Fatalf("drifted file: want %s missing, and either exit 0 with the changed bytes at %s or a refusal before any write; exit=%v writes=%d read=%v alternate=%d bytes err=%v output=%s",
                       digest, changedDigest, err, writes, readErr, len(actual), actualErr, out)
                   }
                 case writes != 1:
