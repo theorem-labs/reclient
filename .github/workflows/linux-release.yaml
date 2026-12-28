@@ -403,7 +403,7 @@ jobs:
           go-version-file: base/go.mod
           cache: false
 
-      - name: Verify native remotetool digest-only downloads
+      - name: Verify native remotetool blob downloads and uploads
         working-directory: base
         env:
           GOWORK: 'off'
@@ -414,21 +414,27 @@ jobs:
 
           import (
             "bytes"
+            "context"
             "crypto/sha256"
             "fmt"
+            "io"
             "net"
             "os"
             "os/exec"
             "path/filepath"
             "strings"
+            "sync"
             "sync/atomic"
             "testing"
+            "time"
 
             repb "github.com/bazelbuild/remote-apis/build/bazel/remote/execution/v2"
             "github.com/bazelbuild/remote-apis-sdks/go/pkg/fakes"
+            "github.com/google/uuid"
             bspb "google.golang.org/genproto/googleapis/bytestream"
             "google.golang.org/grpc"
             "google.golang.org/grpc/codes"
+            "google.golang.org/grpc/credentials/insecure"
             "google.golang.org/grpc/status"
           )
 
@@ -502,6 +508,281 @@ jobs:
               t.Fatalf("downloaded %x/%d, want %s", sha256.Sum256(got), len(got), digest)
             }
             t.Logf("native remotetool downloaded exact bytes for %s", digest)
+          }
+
+          // casFault is what the upload test's CAS does with a finished ByteStream write.
+          type casFault int
+
+          const (
+            storeWrite casFault = iota
+            refuseWrite
+            dropWrite
+            truncateWrite
+            corruptWrite
+          )
+
+          // blobStore is a minimal CAS for the rocq instance: FindMissingBlobs and
+          // ByteStream Write for remotetool, ByteStream Read to read blobs back by digest.
+          type blobStore struct {
+            repb.UnimplementedContentAddressableStorageServer
+            bspb.UnimplementedByteStreamServer
+            fault casFault
+            maxSize int
+            writes atomic.Int32
+            mu sync.Mutex
+            blobs map[string][]byte
+          }
+
+          func (s *blobStore) FindMissingBlobs(_ context.Context, req *repb.FindMissingBlobsRequest) (*repb.FindMissingBlobsResponse, error) {
+            if req.GetInstanceName() != "rocq" {
+              return nil, status.Errorf(codes.InvalidArgument, "unexpected instance %q", req.GetInstanceName())
+            }
+            s.mu.Lock()
+            defer s.mu.Unlock()
+            resp := new(repb.FindMissingBlobsResponse)
+            for _, d := range req.GetBlobDigests() {
+              if _, ok := s.blobs[fmt.Sprintf("%s/%d", d.GetHash(), d.GetSizeBytes())]; !ok {
+                resp.MissingBlobDigests = append(resp.MissingBlobDigests, d)
+              }
+            }
+            return resp, nil
+          }
+
+          func (s *blobStore) Write(stream bspb.ByteStream_WriteServer) error {
+            var name string
+            var key string
+            var data []byte
+            finished := false
+            for {
+              req, err := stream.Recv()
+              if err == io.EOF {
+                if finished {
+                  break
+                }
+                return status.Error(codes.InvalidArgument, "write ended before finish_write")
+              }
+              if err != nil {
+                return err
+              }
+              if finished {
+                return status.Error(codes.InvalidArgument, "request after finish_write")
+              }
+              if name == "" {
+                name = req.GetResourceName()
+                // The pinned SDK uses uncompressed ByteStream writes with the OSS Verify flags.
+                parts := strings.SplitN(name, "/", 7)
+                if len(parts) < 6 || parts[0] != "rocq" || parts[1] != "uploads" ||
+                  parts[3] != "blobs" || parts[4] == "" || parts[5] == "" {
+                  return status.Errorf(codes.InvalidArgument, "unexpected upload resource %q", name)
+                }
+                id, err := uuid.Parse(parts[2])
+                if len(parts[2]) != 36 || err != nil || id.Version() != 4 || id.Variant() != uuid.RFC4122 {
+                  return status.Errorf(codes.InvalidArgument, "invalid version-4 upload UUID in %q", name)
+                }
+                key = parts[4] + "/" + parts[5]
+              } else if next := req.GetResourceName(); next != "" && next != name {
+                return status.Errorf(codes.InvalidArgument, "resource changed from %q to %q", name, next)
+              }
+              if req.GetWriteOffset() != int64(len(data)) {
+                return status.Errorf(codes.InvalidArgument, "write offset %d, want %d", req.GetWriteOffset(), len(data))
+              }
+              if len(req.GetData()) > s.maxSize-len(data) {
+                return status.Error(codes.InvalidArgument, "write exceeds fixture size")
+              }
+              data = append(data, req.GetData()...)
+              finished = req.GetFinishWrite()
+            }
+            if len(data) == 0 {
+              return status.Error(codes.InvalidArgument, "empty upload fixture")
+            }
+            s.writes.Add(1)
+            if s.fault == refuseWrite {
+              return status.Error(codes.PermissionDenied, "smoke CAS refuses this write")
+            }
+            s.mu.Lock()
+            switch s.fault {
+            case storeWrite:
+              s.blobs[key] = data
+            case truncateWrite:
+              s.blobs[key] = data[:len(data)-1]
+            case corruptWrite:
+              corrupted := bytes.Clone(data)
+              corrupted[0] ^= 1
+              s.blobs[key] = corrupted
+            case dropWrite:
+              // Stores nothing.
+            default:
+              s.mu.Unlock()
+              return status.Errorf(codes.Internal, "smoke CAS has no behaviour for fault %d", s.fault)
+            }
+            s.mu.Unlock()
+            // Every fault but refuseWrite acknowledges the whole body.
+            return stream.SendAndClose(&bspb.WriteResponse{CommittedSize: int64(len(data))})
+          }
+
+          func (s *blobStore) Read(req *bspb.ReadRequest, stream bspb.ByteStream_ReadServer) error {
+            key, ok := strings.CutPrefix(req.GetResourceName(), "rocq/blobs/")
+            if !ok || req.GetReadOffset() != 0 || req.GetReadLimit() != 0 {
+              return status.Errorf(codes.InvalidArgument, "unexpected blob request: %s", req)
+            }
+            s.mu.Lock()
+            data, found := s.blobs[key]
+            s.mu.Unlock()
+            if !found {
+              return status.Errorf(codes.NotFound, "%s is not in the CAS", req.GetResourceName())
+            }
+            return stream.Send(&bspb.ReadResponse{Data: data})
+          }
+
+          func TestUploadBlob(t *testing.T) {
+            ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
+            defer cancel()
+            dir := t.TempDir()
+            // The SDK defaults to 1 MiB chunks. Exercise offsets beyond the first chunk.
+            blob := bytes.Repeat([]byte("native upload fixture\x00\n"), 1<<17)
+            want := sha256.Sum256(blob)
+            digest := fmt.Sprintf("%x/%d", want, len(blob))
+            path, drifted := filepath.Join(dir, "blob"), filepath.Join(dir, "drifted")
+            if err := os.WriteFile(path, blob, 0o600); err != nil {
+              t.Fatal(err)
+            }
+            // Same size, one byte changed: the file at --path is not the file --digest names.
+            changed := bytes.Clone(blob)
+            changed[0] ^= 1
+            changedDigest := fmt.Sprintf("%x/%d", sha256.Sum256(changed), len(changed))
+            if err := os.WriteFile(drifted, changed, 0o600); err != nil {
+              t.Fatal(err)
+            }
+            // readBack reads the named digest over ByteStream, as any CAS client would.
+            readBack := func(conn *grpc.ClientConn, digest string) ([]byte, error) {
+              readCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+              defer cancel()
+              stream, err := bspb.NewByteStreamClient(conn).Read(readCtx, &bspb.ReadRequest{ResourceName: "rocq/blobs/" + digest})
+              if err != nil {
+                return nil, err
+              }
+              var got []byte
+              for {
+                resp, err := stream.Recv()
+                if err == io.EOF {
+                  return got, nil
+                }
+                if err != nil {
+                  return nil, err
+                }
+                got = append(got, resp.GetData()...)
+                if len(got) > len(blob) {
+                  return nil, fmt.Errorf("read-back exceeded fixture size")
+                }
+              }
+            }
+            // The negative rows each induce a different outcome that the read-back must reject.
+            for _, tc := range []struct {
+              name string
+              path string
+              fault casFault
+              landed bool // the exact bytes must be readable at digest afterwards
+            }{
+              {"CAS refuses the write", path, refuseWrite, false},
+              {"CAS acknowledges the write and stores nothing", path, dropWrite, false},
+              {"CAS stores a truncated body", path, truncateWrite, false},
+              {"file at --path does not match --digest", drifted, storeWrite, false},
+              {"CAS stores a corrupted body of the same size", path, corruptWrite, false},
+              {"upload", path, storeWrite, true},
+            } {
+              t.Run(tc.name, func(t *testing.T) {
+                s := &blobStore{fault: tc.fault, maxSize: len(blob), blobs: map[string][]byte{}}
+                lis, err := net.Listen("tcp", "127.0.0.1:0")
+                if err != nil {
+                  t.Fatal(err)
+                }
+                server := grpc.NewServer()
+                repb.RegisterContentAddressableStorageServer(server, s)
+                bspb.RegisterByteStreamServer(server, s)
+                go server.Serve(lis)
+                t.Cleanup(server.Stop)
+                addr := lis.Addr().String()
+                conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+                if err != nil {
+                  t.Fatal(err)
+                }
+                defer conn.Close()
+                // The read-back must say "missing" on this CAS before it is trusted to say "present".
+                if got, err := readBack(conn, digest); status.Code(err) != codes.NotFound {
+                  t.Fatalf("read-back before upload: got %d bytes, err=%v; want NotFound", len(got), err)
+                }
+                // The flags OSS Verify passes to upload_blob.
+                uploadCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+                defer cancel()
+                cmd := exec.CommandContext(uploadCtx, os.Getenv("REMOTETOOL"),
+                  "--service="+addr, "--service_no_security", "--instance=rocq", "--cas_concurrency=1",
+                  "--startup_capabilities=false", "--operation=upload_blob", "--digest="+digest,
+                  "--path="+tc.path, "-logtostderr")
+                cmd.WaitDelay = time.Second
+                out, err := cmd.CombinedOutput()
+                if uploadCtx.Err() != nil {
+                  t.Fatalf("upload_blob timed out: %v; output=%s", uploadCtx.Err(), out)
+                }
+                got, readErr := readBack(conn, digest)
+                exact := readErr == nil && bytes.Equal(got, blob) && sha256.Sum256(got) == want
+                writes := s.writes.Load()
+                switch {
+                case tc.landed:
+                  if err != nil || !exact || writes == 0 {
+                    t.Fatalf("upload_blob: err=%v writes=%d; read back %d bytes at %s (err=%v); output=%s",
+                      err, writes, len(got), digest, readErr, out)
+                  }
+                  // OSS Verify also checks that FindMissingBlobs reports the uploaded digest present.
+                  lookupCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+                  defer cancel()
+                  resp, err := repb.NewContentAddressableStorageClient(conn).FindMissingBlobs(lookupCtx, &repb.FindMissingBlobsRequest{
+                    InstanceName: "rocq",
+                    BlobDigests: []*repb.Digest{{Hash: fmt.Sprintf("%x", want), SizeBytes: int64(len(blob))}},
+                  })
+                  if err != nil || len(resp.GetMissingBlobDigests()) != 0 {
+                    t.Fatalf("FindMissingBlobs after upload of %s: missing=%v err=%v", digest, resp.GetMissingBlobDigests(), err)
+                  }
+                  t.Logf("native remotetool uploaded exact bytes for %s", digest)
+                case exact:
+                  t.Fatalf("control left the exact bytes at %s: err=%v output=%s", digest, err, out)
+                case tc.path == drifted:
+                  // upload_blob hashes the file and uses --digest only in its error text, so it uploads
+                  // the changed file under its own digest. If a client starts checking --digest, change this row.
+                  actual, actualErr := readBack(conn, changedDigest)
+                  if status.Code(readErr) != codes.NotFound || err != nil || writes != 1 || actualErr != nil || !bytes.Equal(actual, changed) {
+                    t.Fatalf("drifted file: want %s missing and the changed bytes at %s; exit=%v writes=%d read=%v alternate=%d bytes err=%v output=%s",
+                      digest, changedDigest, err, writes, readErr, len(actual), actualErr, out)
+                  }
+                case writes != 1:
+                  t.Fatalf("control never reached one CAS write: writes=%d err=%v output=%s", writes, err, out)
+                case tc.fault == refuseWrite:
+                  // OSS Verify reads `code = PermissionDenied` in this output to tell a refusal from an outage.
+                  if err == nil || !strings.Contains(string(out), "code = PermissionDenied") || status.Code(readErr) != codes.NotFound {
+                    t.Fatalf("refused write: want PermissionDenied and missing blob; exit=%v read=%v output=%s", err, readErr, out)
+                  }
+                // A client may exit 0 or detect the fault itself; either way the read-back must show the fault.
+                case tc.fault == dropWrite:
+                  if status.Code(readErr) != codes.NotFound {
+                    t.Fatalf("dropped write: want missing blob; exit=%v read=%v output=%s", err, readErr, out)
+                  }
+                case tc.fault == truncateWrite:
+                  if readErr != nil || !bytes.Equal(got, blob[:len(blob)-1]) {
+                    t.Fatalf("truncated write: want %d matching bytes; got %d exit=%v read=%v output=%s",
+                      len(blob)-1, len(got), err, readErr, out)
+                  }
+                case tc.fault == corruptWrite:
+                  if readErr != nil || !bytes.Equal(got, changed) {
+                    t.Fatalf("corrupted write: want the same-size corrupted body; got %d bytes exit=%v read=%v output=%s",
+                      len(got), err, readErr, out)
+                  }
+                default:
+                  t.Fatalf("no assertion for control %q", tc.name)
+                }
+                if !tc.landed {
+                  t.Logf("rejected: exit=%v writes=%d; read back %d bytes at %s (err=%v)", err, writes, len(got), digest, readErr)
+                }
+              })
+            }
           }
           GO
           go test -mod=readonly -v -timeout 75s "$RUNNER_TEMP/remotetool_smoke_test.go"
